@@ -57,16 +57,10 @@ export default class DataResource {
         static authenticate = async (email, password) => {
             const progressSnackbar = pushProgressSnackbar({ message: "로그인 정보를 확인하는 중입니다." });
 
-            // 1. Firebase observer가 로그인 Promise보다 먼저 실행될 수 있으므로 만료 검사 시각을 먼저 기록합니다.
-            localStorage.setItem("timestamp", new Date().toISOString());
-
             try {
                 await signInWithEmailAndPassword(DataResource.#auth, email, password);
                 progressSnackbar.close("로그인 완료. 사용자 데이터를 불러옵니다.", "normal");
             } catch (e) {
-                // 2. 인증에 실패한 시도는 유효한 로그인 세션이 아니므로 선기록한 시각을 제거합니다.
-                localStorage.removeItem("timestamp");
-
                 if (e.code == "auth/user-not-found") {
                     progressSnackbar.close("등록된 계정을 찾지 못했습니다.", "error");
                     if (confirm("해당 계정은 존재하지 않습니다.\n해당 계정으로 새롭게 회원가입을 시도할까요?")) {
@@ -299,16 +293,43 @@ export default class DataResource {
             this.#authenticatedSessionOpen = true;
 
             const authProgress = pushProgressSnackbar({ message: "자동 로그인 상태를 확인하는 중입니다." });
-            const authenticatedAt = Date.parse(localStorage.getItem("timestamp"));
-            const isExpired = !Number.isFinite(authenticatedAt) || Date.now() - authenticatedAt >= 2592000000;
+            const sessionDuration = 7 * 24 * 60 * 60 * 1000;
+            let authenticatedAt = Date.parse(localStorage.getItem("timestamp"));
 
-            if (isExpired) {
+            // 1. 기존 접속 시각이 없거나 만료된 경우에만 실제 Firebase 인증 시각을 확인합니다.
+            // authTime은 토큰 갱신 시각이 아니므로 오래된 자동 로그인 세션이 다시 살아나지 않습니다.
+            if (!Number.isFinite(authenticatedAt) || Date.now() - authenticatedAt >= sessionDuration) {
+                try {
+                    const { authTime } = await user.getIdTokenResult();
+                    authenticatedAt = Date.parse(authTime);
+                } catch (error) {
+                    if (this.#auth.currentUser !== user) return;
+
+                    // 이미 만료된 접속 기록은 연장하지 않습니다. 기록이 없는 경우에는 확인을 다시 시도하도록 안내합니다.
+                    console.error("Firebase 인증 시각 확인 실패:", error);
+                    if (!Number.isFinite(authenticatedAt)) {
+                        authProgress.close("로그인 상태를 확인하지 못했습니다. 다시 접속해 주세요.", "error");
+                        Dynamic.FragMutation.mutate(Working, "로그인 상태 확인 실패. 페이지를 새로고침해 주세요.");
+                        return;
+                    }
+                }
+            }
+
+            if (this.#auth.currentUser !== user) return;
+            const now = Date.now();
+            if (!Number.isFinite(authenticatedAt) || now - authenticatedAt >= sessionDuration) {
                 authProgress.close("로그인 유지 시간이 만료되었습니다.", "error");
-                this.#clearLocalSession();
-                await signOut(this.#auth);
+                await this.Auth.logout();
+                if (this.#auth.currentUser === user) {
+                    Dynamic.FragMutation.mutate(Working, "로그인 유지 시간이 만료되었습니다. 페이지를 새로고침해 주세요.");
+                }
                 return;
             }
-            
+
+            // 2. 유효한 수동 로그인과 자동 로그인 모두 마지막 접속 시각을 갱신합니다.
+            // 만료 검사를 통과한 뒤에만 기록하므로 7일 동안 재접속하지 않은 세션은 연장되지 않습니다.
+            localStorage.setItem("timestamp", new Date(now).toISOString());
+
             authProgress.update("사용자 데이터를 불러오는 중입니다.");
             Dynamic.FragMutation.mutate(Working, "데이터들을 불러오는 중...");
             let loadTimeout;
@@ -331,30 +352,24 @@ export default class DataResource {
                     })
                 ]);
             } catch (error) {
-                // 2. 이전 계정의 늦은 실패가 새로 로그인한 계정까지 로그아웃시키지 않도록 검사합니다.
-                if (this.#auth.currentUser?.uid !== user.uid) return;
+                // 2. 이전 세션의 늦은 실패가 현재 세션의 화면에 영향을 주지 않도록 검사합니다.
+                if (this.#auth.currentUser !== user) return;
 
-                // 3. 서버 연결이 끊기거나 제한 시간 내에 데이터를 읽지 못하면 사용자 세션을 종료합니다.
-                // 로그아웃은 Firestore 응답이 아닌 Firebase Auth의 브라우저 인증 상태를 변경합니다.
+                // 3. 데이터 로드 실패는 인증 세션 만료가 아닙니다.
+                // 사용자 데이터는 화면에 적용하지 않고 인증 상태와 마지막 접속 시각은 보존합니다.
                 console.error("Firestore 사용자 데이터 로드 실패:", error);
                 const disconnected = error.code === "unavailable" || error.code === "deadline-exceeded";
                 authProgress.close(disconnected
-                    ? "Firebase 서버가 응답하지 않아 로그아웃합니다."
-                    : "사용자 데이터를 불러오지 못하여 로그아웃합니다.", "error");
-                await this.Auth.logout();
-
-                // Auth 자체의 로그아웃이 실패하더라도 이전 사용자의 로컬 데이터는 남기지 않습니다.
-                if (this.#auth.currentUser) {
-                    this.#clearLocalSession();
-                    Dynamic.FragMutation.mutate(Working, "로그아웃에 실패했습니다. 페이지를 닫고 다시 접속해 주세요.");
-                }
+                    ? "Firebase 서버가 응답하지 않습니다. 다시 접속해 주세요."
+                    : "사용자 데이터를 불러오지 못했습니다. 다시 접속해 주세요.", "error");
+                Dynamic.FragMutation.mutate(Working, "데이터 로드 실패. 페이지를 새로고침해 주세요.");
                 return;
             } finally {
                 clearTimeout(loadTimeout);
             }
 
             // 4. 읽는 도중 인증 계정이 바뀌었다면 이전 계정의 데이터를 화면에 적용하지 않습니다.
-            if (this.#auth.currentUser?.uid !== user.uid) return;
+            if (this.#auth.currentUser !== user) return;
             const basicData = basic.data() ?? this.Data.basic;
 
             Dynamic.FragMutation.mutate(Working, "데이터들을 동기화하는 중...");
@@ -375,7 +390,7 @@ export default class DataResource {
             }
 
             // 외부 모듈을 가져오는 동안에도 로그아웃될 수 있으므로 최종 화면 변경 전에 다시 확인합니다.
-            if (this.#auth.currentUser?.uid !== user.uid) return;
+            if (this.#auth.currentUser !== user) return;
             Dynamic.scan("#navigator_icon").onclick = () => Dynamic.FragMutation.mutate(Navigation);
             Dynamic.scan("fragment[rid=rander]").remove();
             // Player, Link, Memo는 서로 다른 Fragment로 유지하지만 동일한 하단 라우터를 공유합니다.
